@@ -1,91 +1,190 @@
-from functools import wraps
+import base64
+import hashlib
 import hmac
+import json
 import os
 import socket
+import time
+from datetime import datetime, timezone
+from functools import wraps
+
 from flask import Flask, jsonify, request
 from flask_cors import CORS
 
 app = Flask(__name__)
 
-raw_origins = os.environ.get("ALLOWED_ORIGINS", "*").strip()
-if raw_origins == "*" or raw_origins == "":
-    allowed_origins = "*"
-else:
-    allowed_origins = [
-        origin.strip().rstrip("/")
-        for origin in raw_origins.split(",")
-        if origin.strip()
-    ]
+APP_ENV = os.getenv("APP_ENV", "development")
+API_VERSION = os.getenv("API_VERSION", "1.0.0")
+ADMIN_PASSWORD = os.getenv("ADMIN_PASSWORD", "")
+SECRET_KEY = os.getenv("SECRET_KEY", "change-me-in-production-secret-key")
+TOKEN_TTL_SECONDS = int(os.getenv("ADMIN_TOKEN_TTL", "86400"))
 
-CORS(app, resources={r"/*": {"origins": allowed_origins}})
+raw_origins = os.getenv("ALLOWED_ORIGINS", "*")
+allowed_origins = (
+    "*" if raw_origins.strip() == "*" else [o.strip() for o in raw_origins.split(",") if o.strip()]
+)
 
+CORS(
+    app,
+    resources={
+        r"/*": {
+            "origins": allowed_origins,
+            "methods": ["GET", "POST", "OPTIONS"],
+            "allow_headers": ["Content-Type", "Authorization", "X-API-Key"],
+        }
+    },
+)
 
-def require_api_key(f):
-    @wraps(f)
-    def decorated(*args, **kwargs):
-        expected_key = os.environ.get("API_KEY", "").strip()
-        if not expected_key:
-            return jsonify({"error": "Server API key not configured"}), 500
-
-        provided_key = request.headers.get("X-API-Key", "").strip()
-        if not provided_key or not hmac.compare_digest(provided_key, expected_key):
-            return jsonify({"error": "Unauthorized"}), 401
-
-        return f(*args, **kwargs)
-    return decorated
+VISITORS = []
+MAX_VISITORS = 200
 
 
-@app.route("/")
-def home():
-    return jsonify({
-        "service": "devops-starter-api",
-        "status": "running",
-        "hostname": socket.gethostname()
-    }), 200
+def _b64url_encode(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).decode("utf-8").rstrip("=")
 
 
-@app.route("/health")
+def _b64url_decode(data: str) -> bytes:
+    padding = "=" * (-len(data) % 4)
+    return base64.urlsafe_b64decode((data + padding).encode("utf-8"))
+
+
+def create_admin_token() -> str:
+    payload = {
+        "role": "admin",
+        "exp": int(time.time()) + TOKEN_TTL_SECONDS,
+    }
+    encoded_payload = _b64url_encode(json.dumps(payload, separators=(",", ":")).encode("utf-8"))
+    signature = hmac.new(
+        SECRET_KEY.encode("utf-8"),
+        encoded_payload.encode("utf-8"),
+        hashlib.sha256,
+    ).digest()
+    return f"{encoded_payload}.{_b64url_encode(signature)}"
+
+
+def verify_admin_token(token: str) -> bool:
+    if not token or "." not in token:
+        return False
+    try:
+        encoded_payload, encoded_sig = token.split(".", 1)
+        expected_sig = hmac.new(
+            SECRET_KEY.encode("utf-8"),
+            encoded_payload.encode("utf-8"),
+            hashlib.sha256,
+        ).digest()
+        actual_sig = _b64url_decode(encoded_sig)
+        if not hmac.compare_digest(expected_sig, actual_sig):
+            return False
+        payload = json.loads(_b64url_decode(encoded_payload).decode("utf-8"))
+        return payload.get("role") == "admin" and int(payload.get("exp", 0)) > int(time.time())
+    except Exception:
+        return False
+
+
+def require_admin(fn):
+    @wraps(fn)
+    def wrapper(*args, **kwargs):
+        auth_header = request.headers.get("Authorization", "")
+        token = ""
+        if auth_header.startswith("Bearer "):
+            token = auth_header.split(" ", 1)[1].strip()
+        if not verify_admin_token(token):
+            return jsonify({"error": "Unauthorized admin access"}), 401
+        return fn(*args, **kwargs)
+
+    return wrapper
+
+
+@app.get("/health")
 def health():
     return jsonify({"status": "healthy"}), 200
 
 
-@app.route("/config")
+@app.get("/config")
 def config():
-    return jsonify({
-        "app_env": os.environ.get("APP_ENV", "development"),
-        "app_version": os.environ.get("APP_VERSION", "0.1.0")
-    }), 200
+    return jsonify(
+        {
+            "environment": APP_ENV,
+            "api_version": API_VERSION,
+            "host": socket.gethostname(),
+        }
+    ), 200
 
 
-@app.route("/status")
+@app.get("/status")
 def status():
-    return jsonify({
-        "service": "devops-starter-api",
-        "hostname": socket.gethostname(),
-        "mode": "docker-gunicorn"
-    }), 200
+    return jsonify(
+        {
+            "status": "online",
+            "environment": APP_ENV,
+            "api_version": API_VERSION,
+            "host": socket.gethostname(),
+            "visitors_count": len(VISITORS),
+        }
+    ), 200
 
 
-@app.route("/echo", methods=["POST"])
+@app.post("/echo")
 def echo():
-    data = request.get_json(silent=True)
-    if not isinstance(data, dict):
-        return jsonify({"error": "Request body must be valid JSON"}), 400
+    body = request.get_json(silent=True) or {}
+    return jsonify(
+        {
+            "received": True,
+            "tag": "lab",
+            "payload": body,
+        }
+    ), 201
 
-    message = str(data.get("message", "")).strip()
-    tag = str(data.get("tag", "general")).strip() or "general"
 
-    if not message:
-        return jsonify({"error": "Field 'message' is required"}), 400
+@app.post("/visitors")
+def add_visitor():
+    body = request.get_json(silent=True) or {}
+    raw_name = body.get("name", "")
+    name = " ".join(str(raw_name).strip().split())
 
-    return jsonify({
-        "received": True,
-        "message": message,
-        "tag": tag,
-        "hostname": socket.gethostname()
-    }), 201
+    if not name:
+        return jsonify({"error": "Name is required"}), 400
+    if len(name) > 60:
+        return jsonify({"error": "Name must be 60 characters or fewer"}), 400
+
+    entry = {
+        "id": len(VISITORS) + 1,
+        "name": name,
+        "checked_in_at": datetime.now(timezone.utc).isoformat(),
+    }
+    VISITORS.append(entry)
+    if len(VISITORS) > MAX_VISITORS:
+        del VISITORS[0 : len(VISITORS) - MAX_VISITORS]
+
+    return jsonify({"visitor": entry, "count": len(VISITORS)}), 201
+
+
+@app.get("/visitors")
+def get_visitors():
+    return jsonify({"visitors": VISITORS, "count": len(VISITORS)}), 200
+
+
+@app.post("/admin/login")
+def admin_login():
+    if not ADMIN_PASSWORD:
+        return jsonify({"error": "ADMIN_PASSWORD is not configured on server"}), 503
+
+    body = request.get_json(silent=True) or {}
+    password = str(body.get("password", ""))
+
+    if not password or not hmac.compare_digest(password, ADMIN_PASSWORD):
+        return jsonify({"error": "Invalid admin password"}), 401
+
+    token = create_admin_token()
+    return jsonify({"authenticated": True, "token": token, "expires_in": TOKEN_TTL_SECONDS}), 200
+
+
+@app.get("/admin/verify")
+@require_admin
+def admin_verify():
+    return jsonify({"authenticated": True}), 200
 
 
 if __name__ == "__main__":
-    port = int(os.environ.get("PORT", 8080))
+    port = int(os.getenv("PORT", "5000"))
     app.run(host="0.0.0.0", port=port)
