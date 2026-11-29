@@ -10,6 +10,7 @@ from functools import wraps
 
 from flask import Flask, jsonify, request
 from flask_cors import CORS
+from pymongo import MongoClient
 
 app = Flask(__name__)
 
@@ -18,6 +19,8 @@ API_VERSION = os.getenv("API_VERSION", "1.0.0")
 ADMIN_PASSWORD = os.getenv("ADMIN_PASSWORD", "")
 SECRET_KEY = os.getenv("SECRET_KEY", "change-me-in-production-secret-key")
 TOKEN_TTL_SECONDS = int(os.getenv("ADMIN_TOKEN_TTL", "86400"))
+MONGO_URI = os.getenv("MONGO_URI", "").strip()
+MONGO_DB_NAME = os.getenv("MONGO_DB_NAME", "lab_portal")
 
 raw_origins = os.getenv("ALLOWED_ORIGINS", "*")
 allowed_origins = (
@@ -35,8 +38,24 @@ CORS(
     },
 )
 
-VISITORS = []
-MAX_VISITORS = 200
+visitors_col = None
+_mongo_initialized = False
+FALLBACK_VISITORS = []
+
+
+def _get_visitors_collection():
+    global visitors_col, _mongo_initialized
+    if _mongo_initialized:
+        return visitors_col
+    _mongo_initialized = True
+    if not MONGO_URI:
+        return None
+    try:
+        client = MongoClient(MONGO_URI, serverSelectionTimeoutMS=2000)
+        visitors_col = client[MONGO_DB_NAME]["visitors"]
+    except Exception:
+        visitors_col = None
+    return visitors_col
 
 
 def _b64url_encode(data: bytes) -> str:
@@ -95,31 +114,44 @@ def require_admin(fn):
     return wrapper
 
 
+def _list_visitors():
+    col = _get_visitors_collection()
+    if col is not None:
+        return list(col.find({}, {"_id": 0}).sort("id", 1))
+    return FALLBACK_VISITORS
+
+
 @app.get("/health")
 def health():
-    return jsonify({"status": "healthy"}), 200
+    col = _get_visitors_collection()
+    return jsonify({"status": "healthy", "storage": "mongodb" if col is not None else "memory"}), 200
 
 
 @app.get("/config")
 def config():
+    col = _get_visitors_collection()
     return jsonify(
         {
             "environment": APP_ENV,
             "api_version": API_VERSION,
             "host": socket.gethostname(),
+            "storage": "mongodb" if col is not None else "memory",
         }
     ), 200
 
 
 @app.get("/status")
 def status():
+    col = _get_visitors_collection()
+    items = _list_visitors()
     return jsonify(
         {
             "status": "online",
             "environment": APP_ENV,
             "api_version": API_VERSION,
             "host": socket.gethostname(),
-            "visitors_count": len(VISITORS),
+            "storage": "mongodb" if col is not None else "memory",
+            "visitors_count": len(items),
         }
     ), 200
 
@@ -147,21 +179,32 @@ def add_visitor():
     if len(name) > 60:
         return jsonify({"error": "Name must be 60 characters or fewer"}), 400
 
+    col = _get_visitors_collection()
+    if col is not None:
+        last_doc = col.find_one(sort=[("id", -1)], projection={"id": 1, "_id": 0})
+        next_id = (last_doc["id"] + 1) if last_doc and "id" in last_doc else 1
+        entry = {
+            "id": next_id,
+            "name": name,
+            "checked_in_at": datetime.now(timezone.utc).isoformat(),
+        }
+        col.insert_one(dict(entry))
+        total = col.count_documents({})
+        return jsonify({"visitor": entry, "count": total}), 201
+
     entry = {
-        "id": len(VISITORS) + 1,
+        "id": len(FALLBACK_VISITORS) + 1,
         "name": name,
         "checked_in_at": datetime.now(timezone.utc).isoformat(),
     }
-    VISITORS.append(entry)
-    if len(VISITORS) > MAX_VISITORS:
-        del VISITORS[0 : len(VISITORS) - MAX_VISITORS]
-
-    return jsonify({"visitor": entry, "count": len(VISITORS)}), 201
+    FALLBACK_VISITORS.append(entry)
+    return jsonify({"visitor": entry, "count": len(FALLBACK_VISITORS)}), 201
 
 
 @app.get("/visitors")
 def get_visitors():
-    return jsonify({"visitors": VISITORS, "count": len(VISITORS)}), 200
+    items = _list_visitors()
+    return jsonify({"visitors": items, "count": len(items)}), 200
 
 
 @app.post("/admin/login")
