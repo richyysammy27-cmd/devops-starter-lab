@@ -39,11 +39,23 @@ CORS(
 )
 
 visitors_col = None
-if MONGO_URI:
-    mongo_client = MongoClient(MONGO_URI, serverSelectionTimeoutMS=5000)
-    visitors_col = mongo_client[MONGO_DB_NAME]["visitors"]
-
+_mongo_initialized = False
 FALLBACK_VISITORS = []
+
+
+def _get_visitors_collection():
+    global visitors_col, _mongo_initialized
+    if _mongo_initialized:
+        return visitors_col
+    _mongo_initialized = True
+    if not MONGO_URI:
+        return None
+    try:
+        client = MongoClient(MONGO_URI, serverSelectionTimeoutMS=2000)
+        visitors_col = client[MONGO_DB_NAME]["visitors"]
+    except Exception:
+        visitors_col = None
+    return visitors_col
 
 
 def _b64url_encode(data: bytes) -> str:
@@ -103,31 +115,34 @@ def require_admin(fn):
 
 
 def _list_visitors():
-    if visitors_col is not None:
-        docs = list(visitors_col.find({}, {"_id": 0}).sort("id", 1))
-        return docs
+    col = _get_visitors_collection()
+    if col is not None:
+        return list(col.find({}, {"_id": 0}).sort("id", 1))
     return FALLBACK_VISITORS
 
 
 @app.get("/health")
 def health():
-    return jsonify({"status": "healthy", "storage": "mongodb" if visitors_col is not None else "memory"}), 200
+    col = _get_visitors_collection()
+    return jsonify({"status": "healthy", "storage": "mongodb" if col is not None else "memory"}), 200
 
 
 @app.get("/config")
 def config():
+    col = _get_visitors_collection()
     return jsonify(
         {
             "environment": APP_ENV,
             "api_version": API_VERSION,
             "host": socket.gethostname(),
-            "storage": "mongodb" if visitors_col is not None else "memory",
+            "storage": "mongodb" if col is not None else "memory",
         }
     ), 200
 
 
 @app.get("/status")
 def status():
+    col = _get_visitors_collection()
     items = _list_visitors()
     return jsonify(
         {
@@ -135,7 +150,7 @@ def status():
             "environment": APP_ENV,
             "api_version": API_VERSION,
             "host": socket.gethostname(),
-            "storage": "mongodb" if visitors_col is not None else "memory",
+            "storage": "mongodb" if col is not None else "memory",
             "visitors_count": len(items),
         }
     ), 200
@@ -164,16 +179,17 @@ def add_visitor():
     if len(name) > 60:
         return jsonify({"error": "Name must be 60 characters or fewer"}), 400
 
-    if visitors_col is not None:
-        last_doc = visitors_col.find_one(sort=[("id", -1)], projection={"id": 1, "_id": 0})
+    col = _get_visitors_collection()
+    if col is not None:
+        last_doc = col.find_one(sort=[("id", -1)], projection={"id": 1, "_id": 0})
         next_id = (last_doc["id"] + 1) if last_doc and "id" in last_doc else 1
         entry = {
             "id": next_id,
             "name": name,
             "checked_in_at": datetime.now(timezone.utc).isoformat(),
         }
-        visitors_col.insert_one(dict(entry))
-        total = visitors_col.count_documents({})
+        col.insert_one(dict(entry))
+        total = col.count_documents({})
         return jsonify({"visitor": entry, "count": total}), 201
 
     entry = {
