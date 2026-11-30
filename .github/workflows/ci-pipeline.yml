@@ -6,6 +6,10 @@ on:
   push:
     branches: [ "main" ]
 
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAME: ${{ github.repository }}
+
 permissions:
   contents: read
   packages: write
@@ -15,9 +19,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository code
-        uses: actions/checkout@v6
+        uses: actions/checkout@v4
 
       - name: Run host environment script
+        if: hashFiles('./scripts/system_check.sh') != ''
         run: ./scripts/system_check.sh
 
       - name: Build API Docker image
@@ -25,25 +30,50 @@ jobs:
 
       - name: Start container and verify /health endpoint
         run: |
+          cleanup() {
+            docker rm -f ci-api >/dev/null 2>&1 || true
+          }
+          trap cleanup EXIT
+
           docker run -d --name ci-api -p 8080:8080 devops-starter-api
-          sleep 3
-          curl --fail http://localhost:8080/health
-          docker stop ci-api
-          docker rm ci-api
+
+          ready=0
+          for i in $(seq 1 15); do
+            if curl -fsS http://localhost:8080/health >/dev/null; then
+              ready=1
+              break
+            fi
+            sleep 1
+          done
+
+          if [ "$ready" -ne 1 ]; then
+            echo "Health check failed. Container logs:"
+            docker logs ci-api || true
+            exit 1
+          fi
+
+          curl -fsS http://localhost:8080/health
 
       - name: Log in to GitHub Container Registry
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         uses: docker/login-action@v3
         with:
-          registry: ghcr.io
+          registry: ${{ env.REGISTRY }}
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Tag and push image to GHCR
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         run: |
-          IMAGE_NAME=$(echo "ghcr.io/${{ github.repository }}" | tr '[:upper:]' '[:lower:]')
-          docker tag devops-starter-api:latest "${IMAGE_NAME}:latest"
-          docker tag devops-starter-api:latest "${IMAGE_NAME}:${{ github.sha }}"
-          docker push "${IMAGE_NAME}:latest"
-          docker push "${IMAGE_NAME}:${{ github.sha }}"
+          LOWER_IMAGE=$(echo "${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}" | tr '[:upper:]' '[:lower:]')
+          SHORT_SHA=$(git rev-parse --short=7 "${{ github.sha }}")
+
+          docker tag devops-starter-api "${LOWER_IMAGE}:latest"
+          docker tag devops-starter-api "${LOWER_IMAGE}:${{ github.sha }}"
+          docker tag devops-starter-api "${LOWER_IMAGE}:snapshot-pre-get-post"
+          docker tag devops-starter-api "${LOWER_IMAGE}:sha-${SHORT_SHA}"
+
+          docker push "${LOWER_IMAGE}:latest"
+          docker push "${LOWER_IMAGE}:${{ github.sha }}"
+          docker push "${LOWER_IMAGE}:snapshot-pre-get-post"
+          docker push "${LOWER_IMAGE}:sha-${SHORT_SHA}"
