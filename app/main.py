@@ -78,7 +78,6 @@ def get_db():
             )
             client.admin.command("ping")
             db = client[DB_NAME]
-            # Ensure atomic IDs & phone uniqueness on validated_users
             db.visitors.create_index("id", unique=True)
             db.validated_users.create_index("id", unique=True)
             db.validated_users.create_index("phone_normalized", unique=True)
@@ -248,7 +247,6 @@ def serialize_visitor(doc: dict) -> dict:
 
 
 def serialize_validated_user(doc: dict) -> dict:
-    # Strictly excludes password_hash and internal _id
     return {
         "id": doc.get("id"),
         "visitor_id": doc.get("visitor_id"),
@@ -275,6 +273,17 @@ def add_security_headers(response):
 # ---------------------------------------------------------------------------
 @app.route("/health", methods=["GET"])
 def health():
+    if not MONGODB_URI:
+        return jsonify(
+            {
+                "status": "ok",
+                "service": "leos-lab-api",
+                "version": "1.0.0",
+                "database": "unconfigured",
+                "timestamp": datetime.now(timezone.utc).isoformat(),
+            }
+        ), 200
+
     db_ok = False
     try:
         db = get_db()
@@ -438,13 +447,11 @@ def user_login():
         elif phone:
             user_doc = db.validated_users.find_one({"phone_normalized": phone})
         elif name:
-            # Case-insensitive exact match fallback if localStorage only stored name
             user_doc = db.validated_users.find_one(
                 {"name": {"$regex": f"^{re.escape(name)}$", "$options": "i"}}
             )
 
         if not user_doc:
-            # Constant-time dummy check to avoid timing side-channel
             bcrypt.checkpw(
                 b"dummy-password",
                 b"$2b$12$C6UzMDM.H6dfI/f/IKcEeO6E4q5o6o5o6o5o6o5o6o5o6o5o6o5o6",
@@ -478,7 +485,6 @@ def user_login():
 @app.route("/users/me", methods=["GET"])
 @require_user
 def get_current_user():
-    # IDOR-safe: user_id is read strictly from the HMAC-verified token, never query/URL params
     user_id = int(request.user_claims["user_id"])
     try:
         db = get_db()

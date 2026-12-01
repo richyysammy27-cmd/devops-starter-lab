@@ -19,7 +19,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Run host environment script
         if: hashFiles('./scripts/system_check.sh') != ''
@@ -35,7 +35,7 @@ jobs:
           }
           trap cleanup EXIT
 
-          docker run -d --name ci-api -p 8080:8080 devops-starter-api
+          docker run -d -e SECRET_KEY="ci-smoke-test-secret-key-min-24-chars" --name ci-api -p 8080:8080 devops-starter-api
 
           ready=0
           for i in $(seq 1 15); do
